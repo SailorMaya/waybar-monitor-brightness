@@ -15,8 +15,11 @@ import sys
 import threading
 import time
 
-LAYER_SHELL_LIB = "/usr/lib/libgtk4-layer-shell.so"
-if LAYER_SHELL_LIB not in os.environ.get("LD_PRELOAD", "") and os.path.exists(LAYER_SHELL_LIB):
+LAYER_SHELL_LIB = next((p for p in ("/usr/lib/libgtk4-layer-shell.so", "/usr/lib64/libgtk4-layer-shell.so",
+                                     "/usr/lib/x86_64-linux-gnu/libgtk4-layer-shell.so",
+                                     "/usr/lib/aarch64-linux-gnu/libgtk4-layer-shell.so")
+                        if os.path.exists(p)), None)
+if LAYER_SHELL_LIB and LAYER_SHELL_LIB not in os.environ.get("LD_PRELOAD", ""):
     # gtk4-layer-shell must be loaded before libwayland-client (required for Python)
     os.environ["LD_PRELOAD"] = (LAYER_SHELL_LIB + " " + os.environ.get("LD_PRELOAD", "")).strip()
     os.execv(sys.executable, [sys.executable] + sys.argv)
@@ -62,8 +65,11 @@ def toggle_existing():
     """If the menu is already open, close it and exit (a second click closes)."""
     try:
         pid = int(open(PIDFILE).read().strip())
-        os.kill(pid, 0)
+        # only a real monitor-brightness.py: a pidfile left by a crash may point at a reused pid
+        cmd = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
     except (OSError, ValueError):
+        return
+    if pid == os.getpid() or not any(a.endswith(b"monitor-brightness.py") for a in cmd):
         return
     os.kill(pid, signal.SIGTERM)
     debug(f"close: icon clicked again (pid {pid})")
@@ -120,9 +126,11 @@ def load_cache():
 
 
 def save_cache(c):
+    """Only called from the GTK main thread (background threads hand their results over with idle_add)."""
     os.makedirs(CACHE_DIR, exist_ok=True)
     tmp = CACHE + ".tmp"
-    json.dump(c, open(tmp, "w"))
+    with open(tmp, "w") as f:
+        json.dump(c, f)
     os.replace(tmp, CACHE)
 
 
@@ -175,6 +183,7 @@ class Menu(Gtk.ApplicationWindow):
         super().__init__(application=app)
         self.add_css_class("brightness")
         self.rows, self.writers, self.debounce = {}, {}, {}
+        self.touched = set()          # monitors the user moved: background reads mustn't undo that
         self.cache = load_cache()
         self.leave_timer = None
         self.was_active = False
@@ -224,6 +233,8 @@ class Menu(Gtk.ApplicationWindow):
             return
         for m in hypr_monitors():
             w, h = m["width"] / m["scale"], m["height"] / m["scale"]
+            if m.get("transform", 0) % 2:                 # rotated 90/270
+                w, h = h, w
             if m["x"] <= cx < m["x"] + w and m["y"] <= cy < m["y"] + h:
                 for gm in Gdk.Display.get_default().get_monitors():
                     if gm.get_connector() == m["name"]:
@@ -271,7 +282,8 @@ class Menu(Gtk.ApplicationWindow):
         self.box.append(row)
         self.rows[key] = {"box": row, "scale": scale, "label": val, "handler": handler, "bus": bus}
         if bus is not None:
-            self.writers[key] = BusWriter(bus)
+            old = self.writers.get(key)
+            self.writers[key] = old if old and old.bus == bus else BusWriter(bus)
 
     def average(self):
         vals = [v for k, v in self.cache.get("values", {}).items()
@@ -291,6 +303,8 @@ class Menu(Gtk.ApplicationWindow):
         v = int(round(scale.get_value()))
         self.rows[key]["label"].set_text(f"{v}%")
         targets = [k for k in self.rows if k != "__all__"] if key == "__all__" else [key]
+        self.touched.update(targets)
+        self.touched.add(key)
         if key == "__all__":
             for k in targets:
                 self.set_row(k, v)
@@ -306,11 +320,13 @@ class Menu(Gtk.ApplicationWindow):
         return False
 
     # background: (re)detect monitors if needed, then read real values
+    # (runs in a thread; everything that touches self.cache or widgets goes through idle_add)
     def refresh(self):
         connected = sorted(m["name"] for m in hypr_monitors())
         c = self.cache
+        displays = c.get("displays")
         stale = time.time() - c.get("detected_at", 0) > DETECT_MAX_AGE or c.get("connected") != connected
-        if stale or not c.get("displays"):
+        if stale or not displays:
             try:
                 displays = detect()
             except FileNotFoundError:
@@ -319,26 +335,42 @@ class Menu(Gtk.ApplicationWindow):
             except Exception as e:
                 GLib.idle_add(self.status.set_text, f"Monitor detection failed: {e}")
                 return
-            c.update(displays=displays, connected=connected, detected_at=time.time())
-            save_cache(c)
+            GLib.idle_add(self.apply_detect, displays, connected)
             if not displays:
-                GLib.idle_add(self.status.set_text, "No monitor with DDC/CI found (enable DDC/CI in the monitor's menu)")
                 return
-            GLib.idle_add(self.build, displays)
         threads = []
-        for d in c["displays"]:
+        for d in displays:
             def read(d=d):
                 v = get_brightness(d["bus"])
                 if v is not None:
-                    c.setdefault("values", {})[d["connector"]] = v
-                    GLib.idle_add(self.set_row, d["connector"], v)
+                    GLib.idle_add(self.apply_read, d["connector"], v)
             t = threading.Thread(target=read, daemon=True)
             t.start()
             threads.append(t)
         for t in threads:
             t.join()
-        GLib.idle_add(self.set_row, "__all__", self.average())
-        save_cache(c)
+        GLib.idle_add(self.reads_done)
+
+    def apply_detect(self, displays, connected):
+        self.cache.update(displays=displays, connected=connected, detected_at=time.time())
+        save_cache(self.cache)
+        if displays:
+            self.build(displays)
+        else:
+            self.status.set_text("No monitor with DDC/CI found (enable DDC/CI in the monitor's menu)")
+        return False
+
+    def apply_read(self, key, value):
+        if key not in self.touched:            # the user already moved it: keep their value
+            self.cache.setdefault("values", {})[key] = value
+            self.set_row(key, value)
+        return False
+
+    def reads_done(self):
+        if "__all__" not in self.touched:
+            self.set_row("__all__", self.average())
+        save_cache(self.cache)
+        return False
 
     # closing behaviour (not on focus loss: Hyprland moves focus right after
     # the click on the bar, which made the menu close immediately)
@@ -385,7 +417,13 @@ def main():
                                                       Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
             Menu(a).present()
         app.connect("activate", activate)
-        signal.signal(signal.SIGTERM, lambda *a: GLib.idle_add(app.quit))
+        def on_term(*_):
+            def close_all():
+                for w in app.get_windows():
+                    w.close()                    # flushes pending values and saves the cache
+                app.quit()
+            GLib.idle_add(close_all)
+        signal.signal(signal.SIGTERM, on_term)
         app.run([])
         # let the last brightness changes reach the monitors
         deadline = time.time() + 8
