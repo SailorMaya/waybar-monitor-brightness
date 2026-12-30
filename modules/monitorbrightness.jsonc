@@ -1,0 +1,7 @@
+{
+    "custom/monitorbrightness": {
+        "format": "󰍺",
+        "tooltip-format": "󰍺 Monitor brightness",
+        "on-click": "$HOME/.config/waybar/monitor-brightness/monitor-brightness.py"
+    }
+}
