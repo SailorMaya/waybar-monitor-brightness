@@ -1,5 +1,7 @@
 # waybar-monitor-brightness
 
+<img src="assets/banner.png" alt="waybar-monitor-brightness">
+
 A brightness dropdown for external monitors in [Waybar](https://github.com/Alexays/Waybar) on Hyprland. It has one slider per monitor plus an "All monitors" slider, and it uses DDC/CI through [ddcutil](https://www.ddcutil.com/), so it changes the monitor's real backlight, not a software dimming overlay.
 
 ## Screenshot
