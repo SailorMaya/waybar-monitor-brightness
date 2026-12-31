@@ -21,8 +21,17 @@ LAYER_SHELL_LIB = next((p for p in ("/usr/lib/libgtk4-layer-shell.so", "/usr/lib
                         if os.path.exists(p)), None)
 if LAYER_SHELL_LIB and LAYER_SHELL_LIB not in os.environ.get("LD_PRELOAD", ""):
     # gtk4-layer-shell must be loaded before libwayland-client (required for Python)
+    os.environ["LAYER_SHELL_ORIG_PRELOAD"] = os.environ.get("LD_PRELOAD", "")
     os.environ["LD_PRELOAD"] = (LAYER_SHELL_LIB + " " + os.environ.get("LD_PRELOAD", "")).strip()
     os.execv(sys.executable, [sys.executable] + sys.argv)
+if "LAYER_SHELL_ORIG_PRELOAD" in os.environ:
+    # Loaded at startup now. Don't pass it on to the programs this script starts (hyprctl & co.):
+    # it would load GTK4 into each of them.
+    _orig_preload = os.environ.pop("LAYER_SHELL_ORIG_PRELOAD")
+    if _orig_preload:
+        os.environ["LD_PRELOAD"] = _orig_preload
+    else:
+        os.environ.pop("LD_PRELOAD", None)
 
 import gi  # noqa: E402
 
